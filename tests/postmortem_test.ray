@@ -1,0 +1,154 @@
+//! The whole investigator: the scripted model, the agent, and an MCP server over HTTP (on an
+//! ephemeral port) with two read-only tools and one that writes. The writing one must never be
+//! offered; the first draft cites evidence that does not exist and misses a section, so the
+//! program sends it back once.
+
+import std/json;
+import std/net;
+import mcp/serve;
+import fakemodel;
+import postmortem;
+import settings;
+from std/json import Json;
+
+/// The fake observability (a top-level function: `http_on` builds a provider per request).
+fn observability() -> serve.Provider {
+    var p = serve.provider("fakeobs", "0.1.0");
+    p.instructions = "Fake logs and checks for the tests.";
+    serve.read_only_tool(
+        p,
+        "search_logs",
+        "Logs in a window.",
+        `{"type":"object","properties":{"level":{"type":"string"}}}`,
+        fn(args: Json) -> Result<string, string> {
+            Result.Ok(
+                "2 log(s), oldest first:\n2026-12-14T14:02:10Z ERROR checkout: db pool exhausted\n2026-12-14T14:02:11Z ERROR checkout: db pool exhausted"
+            )
+        }
+    );
+    serve.read_only_tool(
+        p,
+        "check_history",
+        "Changes of state in a window.",
+        "",
+        fn(args: Json) -> Result<string, string> {
+            Result.Ok(
+                "checkout: 10 samples, 3 failed\n  2026-12-14T14:02:00Z DOWN (5000 ms): timeout\n  2026-12-14T14:05:00Z UP (40 ms): HTTP 200"
+            )
+        }
+    );
+    serve.write_tool(
+        p,
+        "restart_service",
+        "Restarts a service.",
+        "",
+        fn(args: Json) -> Result<string, string> { Result.Ok("restarted") }
+    );
+    p
+}
+
+fn report(cites: string, skip: string) -> string {
+    var out = "# Caída de checkout\n";
+    for s in ["Resumen", "Línea de tiempo", "Impacto", "Detección", "Causa raíz", "Acciones"] {
+        if (s != skip) {
+            out = out + "\n## ${s}\n\nEl pool de la base de datos se agotó ${cites}.\n";
+        }
+    }
+    out
+}
+
+fn step_text(t: string) -> string {
+    json.obj().field("text", t).render()
+}
+
+@test
+fn investigates_cites_and_fixes_a_draft() {
+    let listener = net.tcp_listen("127.0.0.1", 0).unwrap();
+    let port = net.local_port(listener);
+    spawn(fn() {
+        let _ = serve.http_on(observability, listener);
+    });
+    let script = `[
+{"tools":[{"name":"obs__check_history","arguments":{}}]},
+{"tools":[{"name":"obs__search_logs","arguments":{"level":"error"}}]},
+${step_text(report("[E1] [E2] [E7]", "Acciones"))},
+${step_text(report("[E1] [E2]", ""))}
+]`;
+    let m = fakemodel.start(script, 0).unwrap();
+    let st = settings.parse(`[servers.obs]
+url = "http://127.0.0.1:${port}/mcp"`).unwrap();
+    let o = postmortem.Options {
+        provider: "endpoint",
+        model: "fake",
+        endpoint: fakemodel.url(m),
+        key: "",
+        max_steps: 10,
+        max_fixes: 2,
+        stream: false,
+        quiet: true
+    };
+    let s = postmortem.open(st, o).unwrap();
+    assert_eq(s.offered, ["obs__search_logs", "obs__check_history"]);
+    assert_eq(s.refused, ["obs__restart_service"]);
+    let w = postmortem.Window { from: 1797256800000, to: 1797264000000 };
+    let r = postmortem.write(s, w, "checkout returned 500s", Channel.bounded(1)).unwrap();
+    postmortem.close(s);
+    assert_eq(r.problems, []);
+    assert_eq(r.drafts, 2);
+    assert_eq(r.evidence, 2);
+    let reqs = fakemodel.requests(m);
+    assert_eq(reqs.len(), 4);
+    // The model sees the window, the reported symptom, only the read-only tools, and numbered answers.
+    assert(reqs[0].contains("checkout returned 500s"));
+    assert(reqs[0].contains("from=2026-12-14T"));
+    assert(reqs[0].contains("obs__search_logs"));
+    assert(!reqs[0].contains("restart_service"));
+    assert(reqs[0].contains("Fake logs and checks for the tests."));
+    assert(reqs[1].contains("[E1]\\ncheckout: 10 samples"));
+    assert(reqs[2].contains("[E2]\\n2 log(s)"));
+    // The fix names what was wrong.
+    assert(reqs[3].contains("the section '## Acciones' is missing"));
+    assert(reqs[3].contains("E7 do not exist (there are 2 tool answers)"));
+    let doc = r.document;
+    assert(doc.starts_with("# Caída de checkout\n"));
+    assert(doc.contains("## Acciones"));
+    assert(doc.contains("> Ventana: 2026-12-14T"));
+    assert(doc.contains("**[E1]** `obs__check_history` `{}`"));
+    assert(doc.contains("**[E2]** `obs__search_logs` `{\"level\":\"error\"}`"));
+    assert(doc.contains("ERROR checkout: db pool exhausted"));
+    fakemodel.stop(m);
+}
+
+@test
+fn a_draft_that_stays_wrong_is_reported() {
+    let listener = net.tcp_listen("127.0.0.1", 0).unwrap();
+    let port = net.local_port(listener);
+    spawn(fn() {
+        let _ = serve.http_on(observability, listener);
+    });
+    // No tool is called, and the report cites nothing it could.
+    let script = `[${step_text(report("[E1]", ""))}, ${step_text(report("[E1]", ""))}]`;
+    let m = fakemodel.start(script, 0).unwrap();
+    let st = settings.parse(`[servers.obs]
+url = "http://127.0.0.1:${port}/mcp"`).unwrap();
+    let o = postmortem.Options {
+        provider: "endpoint",
+        model: "fake",
+        endpoint: fakemodel.url(m),
+        key: "",
+        max_steps: 10,
+        max_fixes: 1,
+        stream: false,
+        quiet: true
+    };
+    let s = postmortem.open(st, o).unwrap();
+    let r = postmortem.write(s, postmortem.Window { from: 0, to: 1 }, "", Channel.bounded(1))
+        .unwrap();
+    postmortem.close(s);
+    assert_eq(r.drafts, 2);
+    assert_eq(
+        r.problems,
+        ["E1 do not exist (there are 0 tool answers): cite only what the tools returned"]
+    );
+    fakemodel.stop(m);
+}

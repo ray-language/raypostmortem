@@ -1,0 +1,11 @@
+[package]
+name = "raypostmortem"
+version = "0.1.0"
+raylang = "1.27.134"
+license = "Apache-2.0"
+
+[dependencies]
+llm = "^0.2.2"
+agent = "^0.2.2"
+mcp = "^0.3.2"
+net = "^0.18.3"

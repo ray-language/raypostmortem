@@ -1,0 +1,15 @@
+# The servers raypostmortem investigates with. Only their read-only tools are offered.
+
+[report]
+lang = "es"   # es | en
+
+[servers.rayobs]
+command = ["rayobs", "mcp", "--api", "http://127.0.0.1:9400"]
+
+[servers.raywatch]
+command = ["raywatch", "mcp", "--api", "http://127.0.0.1:8090"]
+
+# An MCP server over Streamable HTTP, with a bearer token from the environment:
+# [servers.other]
+# url = "http://127.0.0.1:8100/mcp"
+# token_env = "OTHER_MCP_TOKEN"

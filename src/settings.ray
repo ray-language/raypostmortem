@@ -1,0 +1,102 @@
+//! raypostmortem.toml: the MCP servers to investigate with, and the report's language.
+//!
+//!   [report]
+//!   lang = "es"                     # es | en
+//!
+//!   [servers.rayobs]
+//!   command = ["rayobs", "mcp", "--api", "http://127.0.0.1:9400"]
+//!
+//!   [servers.raywatch]
+//!   url = "http://127.0.0.1:8091/mcp"   # Streamable HTTP instead of a command
+//!   token_env = "RAYWATCH_MCP_TOKEN"     # a bearer token, from the environment
+
+import std/toml;
+from std/toml import TomlEntry, TomlValue;
+
+pub struct ServerSpec {
+    name: string,
+    command: [string],
+    url: string,
+    token_env: string,
+}
+
+pub struct Settings {
+    lang: string,
+    servers: [ServerSpec],
+}
+
+pub const LANGS: [string] = ["es", "en"];
+
+fn text(v: TomlValue) -> Option<string> {
+    match (v) {
+        TomlValue.TStr(s) => Option.Some(s),
+        _ => Option.None,
+    }
+}
+
+fn strings(v: TomlValue) -> Option<[string]> {
+    match (v) {
+        TomlValue.TArray(items) => {
+            var out: [string] = [];
+            for it in items {
+                out.push(text(it)?);
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+/// The name in `servers.<name>.<field>`, quotes stripped.
+fn server_of(key: string) -> Option<(string, string)> {
+    if (!key.starts_with("servers.")) {
+        return Option.None;
+    }
+    let rest = key.substring(8, key.len());
+    let dot = rest.last_index_of(".")?;
+    Option.Some((rest.substring(0, dot).replace("\"", ""), rest.substring(dot + 1, rest.len())))
+}
+
+pub fn parse(src: string) -> Result<Settings, string> {
+    let entries = toml.parse_toml(src)?;
+    var lang = "es";
+    var names: [string] = [];
+    let specs: Map<string, ServerSpec> = Map.new();
+    for e in entries {
+        if (e.key == "report.lang") {
+            lang = text(e.value).ok_or("report.lang must be a string")?;
+            if (!LANGS.contains(lang)) {
+                return Result.Err("report.lang must be one of ${join(LANGS, ", ")}");
+            }
+            continue;
+        }
+        let (name, field) = match (server_of(e.key)) {
+            Option.Some(p) => p,
+            Option.None => return Result.Err("unknown key '${e.key}'"),
+        };
+        if (!names.contains(name)) {
+            names.push(name);
+            specs.insert(name, ServerSpec { name: name, command: [], url: "", token_env: "" });
+        }
+        var s = specs.get(name).unwrap();
+        match (field) {
+            "command" => s.command = strings(e.value).ok_or("servers.${name}.command must be an array of strings")?,
+            "url" => s.url = text(e.value).ok_or("servers.${name}.url must be a string")?,
+            "token_env" => s.token_env = text(e.value).ok_or("servers.${name}.token_env must be a string")?,
+            _ => return Result.Err("unknown key '${e.key}'"),
+        }
+        specs.insert(name, s);
+    }
+    var servers: [ServerSpec] = [];
+    for n in names {
+        let s = specs.get(n).unwrap();
+        if ((s.command.len() == 0) == (s.url == "")) {
+            return Result.Err("servers.${n} needs a command or a url (one of them)");
+        }
+        servers.push(s);
+    }
+    if (servers.len() == 0) {
+        return Result.Err("no [servers.<name>]: nothing to investigate with");
+    }
+    Result.Ok(Settings { lang: lang, servers: servers })
+}

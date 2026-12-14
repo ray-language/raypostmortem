@@ -1,0 +1,101 @@
+//! The report: its sections, the checks it must pass, and the evidence appendix that the program
+//! (not the model) writes. Every tool answer is numbered [E1], [E2]…; the report cites them, and a
+//! citation of a number that was never handed out is an invention.
+
+import std/regex;
+
+pub struct Evidence {
+    n: int,
+    tool: string,
+    arguments: string,
+    output: string,
+}
+
+/// The sections of a postmortem, in order, per language.
+pub fn sections(lang: string) -> [string] {
+    if (lang == "en") {
+        ["Summary", "Timeline", "Impact", "Detection", "Root cause", "Action items"]
+    } else {
+        ["Resumen", "Línea de tiempo", "Impacto", "Detección", "Causa raíz", "Acciones"]
+    }
+}
+
+/// The evidence numbers cited inside brackets ([E3], [E1, E3], [E2][E4]), in order, without
+/// repeats.
+pub fn cited(text: string) -> [int] {
+    var out: [int] = [];
+    for group in regex.find_all("\\[[^\\]\n]*\\]", text) {
+        for e in regex.find_all("E[0-9]+", group) {
+            let n = parse_int(e.substring(1, e.len())).unwrap_or(0);
+            if (!out.contains(n)) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// What is wrong with a draft, in words the model can act on ([] = nothing).
+pub fn problems(text: string, evidence: int, lang: string) -> [string] {
+    var out: [string] = [];
+    for s in sections(lang) {
+        if (!text.contains("## ${s}")) {
+            out.push("the section '## ${s}' is missing");
+        }
+    }
+    let c = cited(text);
+    if (evidence > 0 && c.len() == 0) {
+        out.push("no evidence is cited: cite the tool answers as [E1], [E2]…");
+    }
+    var invented: [string] = [];
+    for n in c {
+        if (n < 1 || n > evidence) {
+            invented.push("E${n}");
+        }
+    }
+    if (invented.len() > 0) {
+        out.push(
+            "${join(invented, ", ")} do not exist (there are ${evidence} tool answers): cite only what the tools returned"
+        );
+    }
+    out
+}
+
+fn first_lines(s: string, n: int) -> string {
+    let lines = s.split("\n");
+    if (lines.len() <= n) {
+        return s;
+    }
+    join(lines.slice(0, n), "\n") + "\n… (${lines.len() - n} more lines)"
+}
+
+/// The appendix: every tool answer, numbered, as it came back (cut to 20 lines each).
+pub fn appendix(items: [Evidence], lang: string) -> string {
+    let title = if (lang == "en") { "Evidence" } else { "Evidencia" };
+    var out: [string] = ["## ${title}", ""];
+    for e in items {
+        out.push("**[E${e.n}]** `${e.tool}` `${e.arguments}`");
+        out.push("");
+        out.push("```");
+        out.push(first_lines(e.output.replace("```", "'''"), 20));
+        out.push("```");
+        out.push("");
+    }
+    join(out, "\n")
+}
+
+/// The finished document: a header with the window, the model's report, and the appendix.
+pub fn compose(
+    body: string,
+    items: [Evidence],
+    lang: string,
+    window: string,
+    model: string
+) -> string {
+    let note = if (lang == "en") {
+        "Window: ${window}. Written by raypostmortem (model ${model}) from read-only tools; the evidence below is what they returned."
+    } else {
+        "Ventana: ${window}. Escrito por raypostmortem (modelo ${model}) con herramientas de solo lectura; la evidencia de abajo es lo que devolvieron."
+    };
+    "${body.trim()}\n\n> ${note}\n\n${appendix(items, lang)}"
+}

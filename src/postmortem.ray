@@ -1,0 +1,307 @@
+//! The investigator: an agent (`agent` + `llm`) that only gets the READ-ONLY tools of the
+//! configured MCP servers, each wrapped so that its answer is numbered as evidence. It writes a
+//! postmortem of a time window; the program checks the draft (sections, citations that exist)
+//! and sends it back to be fixed, then adds the evidence appendix itself.
+
+import std/json;
+import std/time;
+import agent/agent;
+import llm/llm;
+import mcp/mcp;
+import report;
+import settings;
+from agent/agent import Event;
+from llm/llm import Config;
+from std/json import Json;
+from report import Evidence;
+
+pub struct Options {
+    provider: string,
+    model: string,
+    endpoint: string,
+    key: string,
+    max_steps: int,
+    /// Rounds of fixes after the first draft.
+    max_fixes: int,
+    stream: bool,
+    quiet: bool,
+}
+
+/// One investigation's window: [from, to) in epoch ms.
+pub struct Window {
+    from: int,
+    to: int,
+}
+
+pub fn window_text(w: Window) -> string {
+    "${time.to_iso8601(time.from_epoch_millis(w.from))} → ${time.to_iso8601(time.from_epoch_millis(w.to))}"
+}
+
+/// The evidence log: numbers handed out in order, kept by one fiber (tool functions get a copy
+/// of what they capture, so they ask it through a channel).
+pub enum Ledger {
+    Add(string, string, string, Channel<int>),
+    All(Channel<[Evidence]>),
+    Clear,
+}
+
+fn ledger_loop(inbox: Channel<Ledger>) {
+    var items: [Evidence] = [];
+    while (true) {
+        match (recv(inbox)) {
+            Option.Some(Ledger.Add(tool, args, output, reply)) => {
+                let n = items.len() + 1;
+                items.push(Evidence { n: n, tool: tool, arguments: args, output: output });
+                send(reply, n);
+            },
+            Option.Some(Ledger.All(reply)) => send(reply, items),
+            Option.Some(Ledger.Clear) => items = [],
+            Option.None => break,
+        }
+    }
+}
+
+fn record(ledger: Channel<Ledger>, tool: string, args: string, output: string) -> int {
+    let reply: Channel<int> = Channel.bounded(1);
+    send(ledger, Ledger.Add(tool, args, output, reply));
+    recv(reply).unwrap_or(0)
+}
+
+pub fn evidence(ledger: Channel<Ledger>) -> [Evidence] {
+    let reply: Channel<[Evidence]> = Channel.bounded(1);
+    send(ledger, Ledger.All(reply));
+    recv(reply).unwrap_or([])
+}
+
+pub struct Session {
+    agent: agent.Agent,
+    sessions: [mcp.Session],
+    ledger: Channel<Ledger>,
+    lang: string,
+    model: string,
+    /// What was offered, and what was left out because it is not read-only.
+    offered: [string],
+    refused: [string],
+    max_fixes: int,
+}
+
+pub fn system_prompt(lang: string) -> string {
+    let language = if (lang == "en") { "English" } else { "Spanish" };
+    let headings = join(report.sections(lang).map(fn(s: string) -> string { "## ${s}" }), ", ");
+    `You are raypostmortem. You investigate an incident in a time window with read-only tools over the observability of a group of services (logs, metrics, traces, uptime checks), and write a blameless postmortem.
+
+Investigate before writing: start wide (what was down, what errored, in the whole window), then narrow down by service and time; follow trace ids. Every tool answer starts with its evidence number, like [E3]. Cite the evidence for every fact you state, right after it: "the checkout check went DOWN at 14:02 [E2]". Never state a time, a number or a cause that no evidence shows; when the evidence does not settle the cause, say so and list the hypotheses with what would confirm each.
+
+Write the report in ${language}, in Markdown, starting with a level-1 title, with exactly these sections in this order: ${headings}. The timeline is a list with times in UTC, oldest first. Action items are concrete and each says what it prevents. Do not write an evidence appendix: the program adds it. Your final answer is the report and nothing else.`
+}
+
+pub fn prompt_for(w: Window, about: string) -> string {
+    let what = if (about == "") { "" } else { " What was reported: ${about}." };
+    "Investigate the window ${window_text(w)} (from=${time.to_iso8601(time.from_epoch_millis(w.from))}, to=${time.to_iso8601(time.from_epoch_millis(w.to))}; the tools take these as from and to).${what} Then write the postmortem."
+}
+
+pub fn config(o: Options, lang: string) -> Result<Config, string> {
+    var c = if (o.provider == "endpoint") {
+        if (o.endpoint == "") {
+            return Result.Err("--endpoint needs a base URL (http://127.0.0.1:11434/v1)");
+        }
+        llm.for_endpoint(o.endpoint, o.model, o.key)
+    } else {
+        if (o.key == "") {
+            return Result.Err(
+                "no API key: set ANTHROPIC_API_KEY, or use --endpoint for a local model, or --fake SCRIPT"
+            );
+        }
+        llm.for_anthropic(o.model, o.key)
+    };
+    c.system = system_prompt(lang);
+    Result.Ok(c)
+}
+
+fn connect(spec: settings.ServerSpec) -> Result<mcp.Session, string> {
+    var server = if (spec.url != "") {
+        mcp.http_server(spec.name, spec.url)
+    } else {
+        mcp.stdio_server(spec.name, spec.command[0], spec.command.slice(1, spec.command.len()))
+    };
+    if (spec.token_env != "") {
+        let token = env(spec.token_env).unwrap_or("");
+        if (token == "") {
+            return Result.Err("servers.${spec.name}: ${spec.token_env} is empty");
+        }
+        server.headers.insert("Authorization", "Bearer ${token}");
+    }
+    server.client_name = "raypostmortem";
+    mcp.connect(server)
+}
+
+fn short(s: string, n: int) -> string {
+    let one = s.replace("\n", " ⏎ ");
+    if (one.len() <= n) { one } else { one.substring(0, n) + "…" }
+}
+
+fn show(e: Event) {
+    match (e) {
+        Event.Thinking(step) => if (step > 1) {
+            eprint("  … step ${step}");
+        },
+        Event.Text(piece) => { },
+        Event.Said(_) => { },
+        Event.Calling(call, risk) => eprint("  → ${call.name} ${short(call.arguments, 120)}"),
+        Event.Returned(call, output, failed) => {
+            let mark = if (failed) { "✗" } else { "←" };
+            eprint("  ${mark} ${short(output, 140)}");
+        },
+        Event.Declined(call, why) => eprint("  ✗ ${call.name}: ${why}"),
+    }
+}
+
+/// Registers the read-only tools of one server as local tools named `<server>__<tool>`, whose
+/// answers are numbered. Returns (offered, refused).
+fn adopt(
+    a: agent.Agent,
+    name: string,
+    s: mcp.Session,
+    ledger: Channel<Ledger>
+) -> Result<([string], [string]), string> {
+    var offered: [string] = [];
+    var refused: [string] = [];
+    for t in mcp.tools(s)? {
+        let exposed = "${name}__${t.name}";
+        if (!t.read_only) {
+            refused.push(exposed);
+            continue;
+        }
+        let tool_name = t.name;
+        agent.tool(a, exposed, t.description, json.stringify(
+            t.schema
+        ), agent.READ, fn(args: Json) -> Result<string, string> {
+            let text = json.stringify(args);
+            match (mcp.call(s, tool_name, args)) {
+                Result.Ok(out) => {
+                    let n = record(ledger, exposed, text, out);
+                    Result.Ok("[E${n}]\n${out}")
+                },
+                Result.Err(e) => Result.Err(e),
+            }
+        });
+        offered.push(exposed);
+    }
+    let said = mcp.instructions(s);
+    if (said != "") {
+        a.instructions.push("About the '${name}' tools:\n${said}");
+    }
+    Result.Ok((offered, refused))
+}
+
+pub fn open(st: settings.Settings, o: Options) -> Result<Session, string> {
+    let c = config(o, st.lang)?;
+    let a = agent.new(c);
+    // Only READ tools are registered, which run at any level; nothing is ever asked.
+    a.autonomy = agent.ASK;
+    a.stream = o.stream;
+    a.max_steps = o.max_steps;
+    if (!o.quiet) {
+        agent.on_event(a, fn(e: Event) {
+            show(e);
+        });
+    }
+    let ledger: Channel<Ledger> = Channel.new();
+    spawn(fn() {
+        ledger_loop(ledger);
+    });
+    var sessions: [mcp.Session] = [];
+    var offered: [string] = [];
+    var refused: [string] = [];
+    for spec in st.servers {
+        let s = match (connect(spec)) {
+            Result.Ok(s) => s,
+            Result.Err(e) => {
+                for x in sessions {
+                    mcp.close(x);
+                }
+                return Result.Err("${spec.name}: ${e}");
+            },
+        };
+        sessions.push(s);
+        match (adopt(a, spec.name, s, ledger)) {
+            Result.Ok((on, off)) => {
+                offered = offered + on;
+                refused = refused + off;
+            },
+            Result.Err(e) => {
+                for x in sessions {
+                    mcp.close(x);
+                }
+                return Result.Err("${spec.name}: ${e}");
+            },
+        }
+    }
+    if (offered.len() == 0) {
+        for x in sessions {
+            mcp.close(x);
+        }
+        return Result.Err("none of the servers offers a read-only tool");
+    }
+    Result.Ok(
+        Session {
+            agent: a,
+            sessions: sessions,
+            ledger: ledger,
+            lang: st.lang,
+            model: o.model,
+            offered: offered,
+            refused: refused,
+            max_fixes: o.max_fixes
+        }
+    )
+}
+
+pub struct Written {
+    /// The finished document (report + appendix).
+    document: string,
+    /// What is still wrong after the last fix ([] = nothing).
+    problems: [string],
+    drafts: int,
+    evidence: int,
+}
+
+/// Investigates `w` and writes the postmortem.
+pub fn write(
+    s: Session,
+    w: Window,
+    about: string,
+    cancel: Channel<int>
+) -> Result<Written, string> {
+    agent.reset(s.agent);
+    send(s.ledger, Ledger.Clear);
+    var r = agent.run_cancellable(s.agent, prompt_for(w, about), cancel)?;
+    if (r.stop != agent.DONE) {
+        return Result.Err("the investigation stopped (${r.stop}) before a report");
+    }
+    var drafts = 1;
+    var items = evidence(s.ledger);
+    var wrong = report.problems(r.text, items.len(), s.lang);
+    while (wrong.len() > 0 && drafts <= s.max_fixes) {
+        eprint("raypostmortem: draft ${drafts} needs fixing: ${join(wrong, "; ")}");
+        let fix = "Rewrite the whole report fixing this: ${join(wrong, "; ")}. Use the tools again if you need more evidence. Answer with the report only.";
+        r = agent.run_cancellable(s.agent, fix, cancel)?;
+        drafts = drafts + 1;
+        items = evidence(s.ledger);
+        wrong = report.problems(r.text, items.len(), s.lang);
+    }
+    Result.Ok(
+        Written {
+            document: report.compose(r.text, items, s.lang, window_text(w), s.model),
+            problems: wrong,
+            drafts: drafts,
+            evidence: items.len()
+        }
+    )
+}
+
+pub fn close(s: Session) {
+    for x in s.sessions {
+        mcp.close(x);
+    }
+}

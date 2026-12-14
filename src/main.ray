@@ -1,0 +1,294 @@
+//! raypostmortem: a postmortem of a time window, written by an agent from the read-only tools of
+//! the observability's MCP servers (rayobs, raywatch…), with every fact tied to its evidence.
+
+import std/fs;
+import std/time;
+import postmortem;
+import settings;
+import fakemodel;
+
+const USAGE: string = `raypostmortem — a postmortem from logs, metrics, traces and checks, over MCP
+
+  raypostmortem write (--since 2h | --from T [--to T]) [--about TEXT] [options]
+                                       investigate the window and write the report
+  raypostmortem tools [--config F]     what the investigator is offered, and what it is not
+  raypostmortem fake-model SCRIPT [--port N]
+                                       a scripted OpenAI-compatible model (tests, demos)
+
+Options of write:
+  --config F        the servers (default raypostmortem.toml)
+  --out F           write the report to F (default stdout)
+  --lang es|en      the report's language (default from the config, es)
+  --model M         default claude-opus-5-5, key in ANTHROPIC_API_KEY
+  --endpoint URL    an OpenAI-compatible server instead
+  --key-env VAR     where the key comes from
+  --fake SCRIPT     the scripted model, no key
+  --steps N         model calls for the investigation (default 40)
+  --fixes N         rounds to fix a draft that fails the checks (default 2)
+  --quiet           no trace of the tool calls on stderr
+
+T is RFC 3339 (2026-12-14T14:00:00Z) or epoch ms. Only tools that declare themselves read-only
+are offered; the report cites each tool answer as [E1], [E2]… and the appendix shows them.`;
+
+const VALUED: [string] = [
+    "--config",
+    "--out",
+    "--lang",
+    "--model",
+    "--endpoint",
+    "--key-env",
+    "--fake",
+    "--steps",
+    "--fixes",
+    "--since",
+    "--from",
+    "--to",
+    "--about",
+    "--port"
+];
+
+fn fail(msg: string) -> int {
+    eprint("raypostmortem: ${msg}");
+    1
+}
+
+fn option(a: [string], name: string) -> Option<string> {
+    for i in 0..a.len() {
+        if (a[i] == name && i + 1 < a.len()) {
+            return Option.Some(a[i + 1]);
+        }
+    }
+    Option.None
+}
+
+fn positional(a: [string]) -> [string] {
+    var out: [string] = [];
+    var i = 0;
+    while (i < a.len()) {
+        if (VALUED.contains(a[i])) {
+            i = i + 2;
+        } else {
+            if (!a[i].starts_with("--")) {
+                out.push(a[i]);
+            }
+            i = i + 1;
+        }
+    }
+    out
+}
+
+/// A duration like 30m, 6h or 2d, in ms.
+pub fn duration_ms(s: string) -> Option<int> {
+    if (s.len() < 2) {
+        return Option.None;
+    }
+    let n = parse_int(s.substring(0, s.len() - 1))?;
+    let unit = match (s.substring(s.len() - 1, s.len())) {
+        "s" => 1000,
+        "m" => 60000,
+        "h" => 3600000,
+        "d" => 86400000,
+        _ => return Option.None,
+    };
+    if (n <= 0) { Option.None } else { Option.Some(n * unit) }
+}
+
+fn instant(s: string) -> Option<int> {
+    match (parse_int(s)) {
+        Option.Some(n) => Option.Some(n),
+        Option.None => time.parse_iso8601_millis(s).ok(),
+    }
+}
+
+/// The window from --since, or --from and --to.
+pub fn window_of(a: [string], now: int) -> Result<postmortem.Window, string> {
+    match (option(a, "--from")) {
+        Option.Some(f) => {
+            let from = instant(f).ok_or("bad --from '${f}' (RFC 3339 or epoch ms)")?;
+            let to = match (option(a, "--to")) {
+                Option.Some(t) => instant(t).ok_or("bad --to '${t}' (RFC 3339 or epoch ms)")?,
+                Option.None => now,
+            };
+            if (to <= from) {
+                return Result.Err("--to must come after --from");
+            }
+            Result.Ok(postmortem.Window { from: from, to: to })
+        },
+        Option.None => {
+            let s = option(a, "--since").ok_or(
+                "say which window: --since 2h, or --from T [--to T]"
+            )?;
+            let d = duration_ms(s).ok_or("bad --since '${s}' (like 30m, 6h, 2d)")?;
+            Result.Ok(postmortem.Window { from: now - d, to: now })
+        },
+    }
+}
+
+fn load(a: [string]) -> Result<settings.Settings, string> {
+    let path = option(a, "--config").unwrap_or("raypostmortem.toml");
+    let src = fs.read_file(path).map_err(fn(e: string) -> string { "${path}: ${e}" })?;
+    var st = settings.parse(src).map_err(fn(e: string) -> string { "${path}: ${e}" })?;
+    match (option(a, "--lang")) {
+        Option.Some(l) => {
+            if (!settings.LANGS.contains(l)) {
+                return Result.Err("--lang must be es or en");
+            }
+            st.lang = l;
+        },
+        Option.None => { },
+    }
+    Result.Ok(st)
+}
+
+fn options_of(a: [string], fake_url: string) -> postmortem.Options {
+    var provider = "anthropic";
+    let endpoint = option(a, "--endpoint").unwrap_or(fake_url);
+    if (endpoint != "") {
+        provider = "endpoint";
+    }
+    let key_env = option(a, "--key-env").unwrap_or(
+        if (provider == "endpoint") { "" } else { "ANTHROPIC_API_KEY" }
+    );
+    let int_of = fn(name: string, default: int) -> int {
+        option(a, name).and_then(fn(s: string) -> Option<int> { parse_int(s) }).unwrap_or(default)
+    };
+    postmortem.Options {
+        provider: provider,
+        model: option(a, "--model").unwrap_or(if (fake_url != "") { "fake" } else { "claude-opus-5-5" }),
+        endpoint: endpoint,
+        key: if (key_env == "") { "" } else { env(key_env).unwrap_or("") },
+        max_steps: int_of("--steps", 40),
+        max_fixes: int_of("--fixes", 2),
+        stream: false,
+        quiet: a.contains("--quiet")
+    }
+}
+
+fn cmd_write(a: [string]) -> int {
+    let w = match (window_of(a, time.now())) {
+        Result.Ok(w) => w,
+        Result.Err(e) => return fail(e),
+    };
+    let st = match (load(a)) {
+        Result.Ok(s) => s,
+        Result.Err(e) => return fail(e),
+    };
+    var fake: Option<fakemodel.Running> = Option.None;
+    var fake_url = "";
+    match (option(a, "--fake")) {
+        Option.Some(path) => {
+            let script = match (fs.read_file(path)) {
+                Result.Ok(s) => s,
+                Result.Err(e) => return fail("${path}: ${e}"),
+            };
+            match (fakemodel.start(script, 0)) {
+                Result.Ok(r) => {
+                    fake_url = fakemodel.url(r);
+                    fake = Option.Some(r);
+                },
+                Result.Err(e) => return fail("${path}: ${e}"),
+            }
+        },
+        Option.None => { },
+    }
+    let o = options_of(a, fake_url);
+    let s = match (postmortem.open(st, o)) {
+        Result.Ok(s) => s,
+        Result.Err(e) => return fail(e),
+    };
+    eprint(
+        "raypostmortem: ${postmortem.window_text(w)}; model ${o.model}; ${s.offered.len()} read-only tool(s)${if (s.refused.len() > 0) { ", left out: ${join(s.refused, ", ")}" } else { "" }}"
+    );
+    let cancel: Channel<int> = Channel.bounded(1);
+    let r = postmortem.write(s, w, option(a, "--about").unwrap_or(""), cancel);
+    postmortem.close(s);
+    match (fake) {
+        Option.Some(m) => fakemodel.stop(m),
+        Option.None => { },
+    }
+    let done = match (r) {
+        Result.Ok(d) => d,
+        Result.Err(e) => return fail(e),
+    };
+    match (option(a, "--out")) {
+        Option.Some(path) => match (fs.write_file(path, done.document + "\n")) {
+            Result.Ok(_) => eprint("raypostmortem: wrote ${path}"),
+            Result.Err(e) => return fail("${path}: ${e}"),
+        },
+        Option.None => print(done.document),
+    }
+    eprint("raypostmortem: ${done.drafts} draft(s), ${done.evidence} piece(s) of evidence");
+    if (done.problems.len() > 0) {
+        eprint("raypostmortem: still wrong after the fixes: ${join(done.problems, "; ")}");
+        return 3;
+    }
+    0
+}
+
+fn cmd_tools(a: [string]) -> int {
+    let st = match (load(a)) {
+        Result.Ok(s) => s,
+        Result.Err(e) => return fail(e),
+    };
+    // The wiring only; no model is asked.
+    var o = options_of(a, "http://127.0.0.1:9/v1");
+    o.quiet = true;
+    let s = match (postmortem.open(st, o)) {
+        Result.Ok(s) => s,
+        Result.Err(e) => return fail(e),
+    };
+    for t in s.offered {
+        print(t);
+    }
+    for t in s.refused {
+        print("${t} (left out: not read-only)");
+    }
+    postmortem.close(s);
+    0
+}
+
+fn cmd_fake(a: [string]) -> int {
+    let p = positional(a);
+    if (p.len() != 1) {
+        return fail("fake-model SCRIPT [--port N]");
+    }
+    let script = match (fs.read_file(p[0])) {
+        Result.Ok(s) => s,
+        Result.Err(e) => return fail("${p[0]}: ${e}"),
+    };
+    let port = option(a, "--port")
+        .and_then(fn(s: string) -> Option<int> { parse_int(s) })
+        .unwrap_or(0);
+    match (fakemodel.start(script, port)) {
+        Result.Ok(r) => {
+            print("fake model at ${fakemodel.url(r)} (Ctrl-C to stop)");
+            let sig = signals();
+            recv(sig);
+            fakemodel.stop(r);
+            0
+        },
+        Result.Err(e) => fail(e),
+    }
+}
+
+fn main() -> int {
+    let a = args();
+    if (a.len() == 0) {
+        print(USAGE);
+        return 2;
+    }
+    let rest = a.slice(1, a.len());
+    match (a[0]) {
+        "write" => cmd_write(rest),
+        "tools" => cmd_tools(rest),
+        "fake-model" => cmd_fake(rest),
+        "help" => {
+            print(USAGE);
+            0
+        },
+        _ => {
+            eprint(USAGE);
+            2
+        },
+    }
+}
